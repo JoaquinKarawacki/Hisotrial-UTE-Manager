@@ -118,7 +118,7 @@ class HistorialApi:
 
     # ── DESCARGAS ─────────────────────────────────────────────────────────────
 
-    def iniciar_descarga(self, cliente_id: int, subcuentas_seleccionadas: list[str] = None) -> dict:
+    def iniciar_descarga(self, cliente_id: int, subcuentas_seleccionadas: list[str] = None, max_facturas: int = 24) -> dict:
         """
         Lanza la descarga de historial para un cliente específico.
         Obtiene credenciales de la BD e inicia descarga en hilo separado.
@@ -131,11 +131,17 @@ class HistorialApi:
             cliente = db.get_cliente(cliente_id)
             if not cliente:
                 return {"ok": False, "error": "Cliente no encontrado"}
-            
+
             usuario = cliente["usuario"]
             password = cliente["password_decoded"]
             output_dir = os.path.join(BASE_OUTPUT, cliente["nombre"])
             cuentas = [str(c).strip() for c in (subcuentas_seleccionadas or []) if str(c).strip()]
+
+            # Cantidad de facturas a descargar por subcuenta (default 24).
+            try:
+                max_facturas = max(1, int(max_facturas))
+            except (TypeError, ValueError):
+                max_facturas = 24
 
             self._descarga_en_curso = True
             self._descarga_id = db.registrar_descarga(cliente_id, usuario, output_dir)
@@ -145,6 +151,7 @@ class HistorialApi:
             self._log(f"   Cliente : {cliente['nombre']}")
             self._log(f"   Usuario : {usuario}")
             self._log(f"   Subcuentas seleccionadas: {len(cuentas)}")
+            self._log(f"   Facturas por subcuenta  : {max_facturas}")
             self._log(f"   Salida  : {output_dir}")
 
             def tarea():
@@ -155,6 +162,7 @@ class HistorialApi:
                         cuentas_seleccionadas=cuentas,
                         output_dir=output_dir,
                         log_fn=self._log,
+                        max_facturas=max_facturas,
                     )
                     db.finalizar_descarga(self._descarga_id, "exitosa")
                     self._log("✓ Descarga completada y registrada en historial")

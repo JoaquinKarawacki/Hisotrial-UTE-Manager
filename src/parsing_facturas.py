@@ -42,6 +42,13 @@ def detectar_tipo_factura(pdf_path: str) -> str:
     return "GS" if contar_paginas_pdf(pdf_path) == 1 else "TH"
 
 
+def _safe_path_fragment(value: str) -> str:
+    """Normaliza texto para usarlo en nombres de archivo/carpeta en Windows."""
+    raw = str(value or "").strip()
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", raw)
+    return cleaned or "sin_nombre"
+
+
 def _norm_spaces(s: str) -> str:
     return " ".join((s or "").split())
  

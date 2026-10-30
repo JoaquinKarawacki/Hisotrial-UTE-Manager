@@ -7,7 +7,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from parsing_facturas import _to_excel_number
+from parsing_facturas import _to_excel_number, _safe_path_fragment
 
 
 # =========================

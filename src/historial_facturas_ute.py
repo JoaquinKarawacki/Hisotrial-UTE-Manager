@@ -15,6 +15,7 @@ from parsing_facturas import (
     contar_paginas_pdf,
     detectar_tipo_factura,
     parse_factura_historial,
+    _safe_path_fragment,
 )
 from excel_export import guardar_excel_consolidado
  
@@ -181,6 +182,123 @@ def recolectar_todas_las_cuentas(frame, page) -> list[str]:
     return cuentas
  
  
+def _click_fila_cuenta(frame, cuenta_actual: str) -> bool:
+    """Busca en las filas visibles de la jTable una cuya primera celda sea
+    exactamente `cuenta_actual` y le hace click. Match exacto para no clickear
+    un suministro que sea prefijo de otro cuando el buscador filtra parcial.
+
+    Retorna True si clickeo una fila, False si no encontro coincidencia exacta.
+    """
+    filas = frame.locator("tr.jtable-data-row")
+    try:
+        total_filas = filas.count()
+    except Exception:
+        return False
+
+    for j in range(total_filas):
+        try:
+            txt = filas.nth(j).locator("td").nth(0).inner_text(timeout=3000).strip()
+        except Exception:
+            continue
+        if txt == cuenta_actual:
+            try:
+                filas.nth(j).click(timeout=5000)
+                return True
+            except Exception:
+                return False
+    return False
+
+
+def _buscar_cuenta_directo(frame, page, cuenta_actual: str, log) -> bool:
+    """Usa el buscador del portal UTE para saltar directo al suministro, en vez
+    de paginar la tabla fila por fila. Imprescindible en cuentas con miles de
+    suministros (ej: Secundaria), donde la paginacion tarda muchisimo.
+
+    Es defensivo: prueba varios selectores candidatos para el input y dispara la
+    busqueda con Enter y, si existe, con el boton. Ante cualquier fallo o si no
+    encuentra el buscador, devuelve False para que el caller caiga al metodo de
+    paginacion (_seleccionar_cuenta_en_tabla).
+
+    NOTA: los selectores de abajo son candidatos a confirmar/ajustar con la
+    inspeccion en vivo del portal (ver plan). El resto del flujo no depende de
+    cuales terminen siendo los selectores correctos.
+    """
+    input_selectors = [
+        "input[type='search']",
+        "input[placeholder*='uministro' i]",
+        "input[placeholder*='uscar' i]",
+        "input[placeholder*='uenta' i]",
+        "input[id*='uscar' i]",
+        "input[name*='uscar' i]",
+        "input[id*='filtro' i]",
+    ]
+    boton_selectors = [
+        "#btnBuscar",
+        "button#btnBuscar",
+        "button:has-text('Buscar')",
+        "a:has-text('Buscar')",
+    ]
+
+    try:
+        caja = None
+        for sel in input_selectors:
+            loc = frame.locator(sel)
+            try:
+                if loc.count() > 0 and loc.first.is_visible():
+                    caja = loc.first
+                    break
+            except Exception:
+                continue
+        if caja is None:
+            return False
+
+        caja.fill("")
+        caja.fill(str(cuenta_actual))
+        page.wait_for_timeout(200)
+
+        disparada = False
+        try:
+            caja.press("Enter")
+            disparada = True
+        except Exception:
+            pass
+        for sel in boton_selectors:
+            btn = frame.locator(sel)
+            try:
+                if btn.count() > 0 and btn.first.is_visible():
+                    btn.first.click(timeout=5000)
+                    disparada = True
+                    break
+            except Exception:
+                continue
+        if not disparada:
+            return False
+
+        _esperar_tabla_libre(frame)
+        try:
+            frame.locator("tr.jtable-data-row").first.wait_for(state="visible", timeout=12000)
+        except Exception:
+            return False
+
+        if _click_fila_cuenta(frame, cuenta_actual):
+            log(f"  [{cuenta_actual}] Encontrada via buscador directo.")
+            return True
+        return False
+    except Exception as e:
+        if not _es_error_frame_detached(e):
+            log(f"  [{cuenta_actual}] [WARN] buscador directo fallo: {e}")
+        return False
+
+
+def _ir_a_subcuenta(frame, page, cuenta_actual: str, log) -> bool:
+    """Lleva a la pagina de una subcuenta: primero intenta el buscador directo
+    del portal; si no esta disponible o no encuentra, cae a la paginacion."""
+    if _buscar_cuenta_directo(frame, page, cuenta_actual, log):
+        return True
+    log(f"  [{cuenta_actual}] Buscador directo sin resultado; recorriendo tabla...")
+    return _seleccionar_cuenta_en_tabla(frame, page, cuenta_actual)
+
+
 def _seleccionar_cuenta_en_tabla(frame, page, cuenta_actual: str, max_paginas: int = 80) -> bool:
     paginas_recorridas = 0
     reintentos_detach = 0
@@ -200,24 +318,9 @@ def _seleccionar_cuenta_en_tabla(frame, page, cuenta_actual: str, max_paginas: i
                 continue
             return False
  
-        filas = frame.locator("tr.jtable-data-row")
-        try:
-            total_filas = filas.count()
-        except Exception:
-            return False
- 
-        for j in range(total_filas):
-            try:
-                txt = filas.nth(j).locator("td").nth(0).inner_text(timeout=3000).strip()
-            except Exception:
-                continue
-            if txt == cuenta_actual:
-                try:
-                    filas.nth(j).click(timeout=5000)
-                    return True
-                except Exception:
-                    return False
- 
+        if _click_fila_cuenta(frame, cuenta_actual):
+            return True
+
         btn_next = frame.locator("span.jtable-page-number-next")
         if btn_next.count() == 0:
             return False
@@ -556,13 +659,6 @@ def descargar_factura_por_url(context, page, bill_url: str, out_pdf: str, log) -
     return None
 
 
-def _safe_path_fragment(value: str) -> str:
-    """Normaliza texto para usarlo en nombres de archivo/carpeta en Windows."""
-    raw = str(value or "").strip()
-    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", raw)
-    return cleaned or "sin_nombre"
-
-
 def _renombrar_factura(pdf_path: str, cuenta_actual, datos: dict, n: int) -> str:
     """Renombra 'factura_NNN.pdf' a '{cuenta} {GS|TH} {NNN}_{nro_factura}.pdf'.
 
@@ -592,7 +688,7 @@ def _renombrar_factura(pdf_path: str, cuenta_actual, datos: dict, n: int) -> str
         return pdf_path
  
  
-def procesar_subcuenta_historial(context, page, frame, cuenta_actual, output_dir, log) -> list[dict]:
+def procesar_subcuenta_historial(context, page, frame, cuenta_actual, output_dir, log, max_facturas: int = MAX_FACTURAS_VALIDAS) -> list[dict]:
     abrir_mis_facturas_historial(page, frame, log)
  
     cuenta_nombre = _safe_path_fragment(str(cuenta_actual))
@@ -612,7 +708,7 @@ def procesar_subcuenta_historial(context, page, frame, cuenta_actual, output_dir
     firma_pagina_anterior: tuple[str, ...] = ()
     repeticiones_misma_pagina = 0
  
-    while len(validas) < MAX_FACTURAS_VALIDAS:
+    while len(validas) < max_facturas:
         if (time.monotonic() - inicio) > max_segundos:
             log(f"  [{cuenta_actual}] Corte por tiempo. Se exporta parcial.")
             break
@@ -624,7 +720,7 @@ def procesar_subcuenta_historial(context, page, frame, cuenta_actual, output_dir
         if not frame:
             break
  
-        links = obtener_links_facturas_historial(frame)
+        links = obtener_links_facturas_historial(frame, min_links=max_facturas)
         if not links:
             log(f"  [{cuenta_actual}] Sin links en pagina {pagina}.")
             break
@@ -649,7 +745,7 @@ def procesar_subcuenta_historial(context, page, frame, cuenta_actual, output_dir
             paginas_sin_nuevos = 0
 
         for bill_url in links_nuevos:
-            if len(validas) >= MAX_FACTURAS_VALIDAS:
+            if len(validas) >= max_facturas:
                 break
             if (time.monotonic() - inicio) > max_segundos:
                 break
@@ -692,11 +788,11 @@ def procesar_subcuenta_historial(context, page, frame, cuenta_actual, output_dir
             if parse_ok:
                 validas.append(datos)
                 filas_excel.append(datos)
-                log(f"    [{cuenta_actual}] {len(validas)}/{MAX_FACTURAS_VALIDAS} validas ({npags} pag(s)).")
+                log(f"    [{cuenta_actual}] {len(validas)}/{max_facturas} validas ({npags} pag(s)).")
             else:
                 descartadas += 1
 
-        if len(validas) >= MAX_FACTURAS_VALIDAS:
+        if len(validas) >= max_facturas:
             break
         if (time.monotonic() - inicio) > max_segundos:
             break
@@ -734,6 +830,7 @@ def run_historial(
     cuentas_seleccionadas: list[str],
     output_dir: str,
     log_fn=None,
+    max_facturas: int = MAX_FACTURAS_VALIDAS,
 ):
     def log(msg):
         if log_fn:
@@ -790,17 +887,22 @@ def run_historial(
  
             if multi:
                 log("Modo MULTI-CUENTAS.")
-                todas = recolectar_todas_las_cuentas(frame, page)
-                log(f"Subcuentas en portal: {len(todas)}")
-                if not todas:
-                    log("No se pudieron listar subcuentas. Probando CUENTA UNICA.")
-                    multi = False
- 
+                if cuentas_seleccionadas:
+                    # Hay subcuentas elegidas: NO enumeramos todo el portal (lentisimo
+                    # en cuentas con miles de suministros). Vamos directo a cada una via
+                    # el buscador del portal (_ir_a_subcuenta).
+                    a_procesar = list(cuentas_seleccionadas)
+                    log("Busqueda directa de suministros (sin enumerar el portal).")
+                else:
+                    # Sin seleccion: hay que listar todas para procesarlas.
+                    todas = recolectar_todas_las_cuentas(frame, page)
+                    log(f"Subcuentas en portal: {len(todas)}")
+                    if not todas:
+                        log("No se pudieron listar subcuentas. Probando CUENTA UNICA.")
+                        multi = False
+                    a_procesar = todas
+
             if multi:
-                a_procesar = (
-                    [c for c in todas if c in cuentas_seleccionadas]
-                    if cuentas_seleccionadas else todas
-                )
                 log(f"A procesar: {len(a_procesar)}")
  
                 for cuenta_actual in a_procesar:
@@ -815,8 +917,8 @@ def run_historial(
                         if not frame:
                             log(f"[{cuenta_actual}] Sin iframe.")
                             continue
-                        if not _seleccionar_cuenta_en_tabla(frame, page, cuenta_actual):
-                            log(f"[{cuenta_actual}] No encontrada en tabla.")
+                        if not _ir_a_subcuenta(frame, page, cuenta_actual, log):
+                            log(f"[{cuenta_actual}] No encontrada en el portal.")
                             continue
                         if not _esperar_contexto_subcuenta(page, frame, timeout_ms=30000):
                             log(f"[{cuenta_actual}] Timeout esperando carga.")
@@ -824,7 +926,7 @@ def run_historial(
                         page.wait_for_timeout(500)
                         frame = _reenganchar_frame(page, frame)
                         datos = procesar_subcuenta_historial(
-                            context, page, frame, cuenta_actual, output_dir, log
+                            context, page, frame, cuenta_actual, output_dir, log, max_facturas=max_facturas
                         )
                     except PlaywrightTimeoutError:
                         log(f"[{cuenta_actual}] Timeout.")
@@ -855,7 +957,7 @@ def run_historial(
                 datos: list[dict] = []
                 try:
                     datos = procesar_subcuenta_historial(
-                        context, page, frame, cuenta_actual, output_dir, log
+                        context, page, frame, cuenta_actual, output_dir, log, max_facturas=max_facturas
                     )
                 finally:
                     guardar_excel_consolidado(datos, cuenta_actual, output_dir, log)

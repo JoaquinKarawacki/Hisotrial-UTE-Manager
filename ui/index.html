@@ -326,6 +326,10 @@
           <p style="margin-bottom: 16px; font-size: 12px; color: var(--seg-gray);">
             Si no seleccionas subcuentas, se descargan todas las del portal. Si seleccionas, solo esas.
           </p>
+          <div class="form-group" style="max-width: 220px;">
+            <label class="form-label" for="maxFacturas">Facturas a descargar (por subcuenta)</label>
+            <input type="number" id="maxFacturas" class="form-input" value="24" min="1" max="48" step="1" />
+          </div>
           <div class="form-actions">
             <button id="btnDescargar" class="btn btn-primary" onclick="iniciarDescarga(${cliente.id})">Iniciar Descarga</button>
           </div>
@@ -606,6 +610,12 @@
       const logsDiv = document.getElementById('logsContent');
       const seleccion = (state.selectedSubcuentas[clienteId] || []).slice();
 
+      const maxInput = document.getElementById('maxFacturas');
+      let maxFacturas = parseInt(maxInput && maxInput.value, 10);
+      if (!Number.isFinite(maxFacturas) || maxFacturas < 1) {
+        maxFacturas = 24;
+      }
+
       state.descargaEnCurso = true;
       btnDescargar.disabled = true;
       btnDescargar.textContent = 'Descargando...';
@@ -613,7 +623,7 @@
       logsDiv.classList.remove('empty');
 
       try {
-        const result = await window.pywebview.api.iniciar_descarga(clienteId, seleccion);
+        const result = await window.pywebview.api.iniciar_descarga(clienteId, seleccion, maxFacturas);
         if (!result || !result.ok) {
           logsDiv.textContent += 'Error: ' + ((result && result.error) || 'Desconocido') + '\n';
         }

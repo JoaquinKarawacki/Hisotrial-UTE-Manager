@@ -341,6 +341,14 @@ def extract_cuadro_superior(pdf_path: str, archivo: str) -> dict:
         nro_factura = f"{ml.group(1)} {ml.group(2)}"
         fecha_emision = ml.group(3)
         prox_venc = ml.group(4)
+    if not ml:
+        # Facturas mas viejas del historial no traen Proximo Vencimiento: la
+        # linea es solo "B 9685806 05/11/2026". Se toma la fecha de emision
+        # igual (antes se perdia y solo quedaba el nro. de factura).
+        ml = re.search(r"\b([A-Z])\s*(\d{6,10})[ \t]+" + DATE_PAT + r"\b", all_text)
+        if ml:
+            nro_factura = f"{ml.group(1)} {ml.group(2)}"
+            fecha_emision = ml.group(3)
     else:
         mnf = re.search(r"\b([A-Z])\s*(\d{6,10})\b", all_text)
         if mnf:

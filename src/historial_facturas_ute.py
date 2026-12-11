@@ -24,6 +24,7 @@ from excel_export import guardar_excel_consolidado
 # =========================
 UTE_LOGIN = "https://identityserver.ute.com.uy/Account/Login"
 SERVICIOS_EN_LINEA = "https://www.ute.com.uy/clientes/tramites-y-servicios/servicios-en-linea"
+AUTOSERVICIO_BASE = "https://autoservicio.ute.com.uy/SelfService/SSvcController/"
  
 MAX_FACTURAS_VALIDAS = 24
  
@@ -75,12 +76,12 @@ def extraer_posibles_urls_pdf(html: str, base_url: str) -> list[str]:
 # =========================
 # Navegacion UTE — helpers
 # =========================
-def esperar_frame_autoservicio(page):
+def esperar_frame_autoservicio(page, timeout_ms: int = 40000):
     patrones_url = [
         re.compile(r"autoservicio\.ute\.com\.uy", re.I),
         re.compile(r"selfservice", re.I),
     ]
-    for _ in range(160):
+    for _ in range(max(1, timeout_ms // 250)):
         for fr in page.frames:
             fr_url = (fr.url or "").strip()
             if fr_url and any(p.search(fr_url) for p in patrones_url):
@@ -290,6 +291,119 @@ def _buscar_cuenta_directo(frame, page, cuenta_actual: str, log) -> bool:
         return False
 
 
+def _cerrar_modal_datos_personales(frame) -> None:
+    """Al entrar a una cuenta, el autoservicio muestra el modal 'Actualizacion de
+    datos personales' (#modalConfirmPerDataChg), que intercepta los clicks.
+    Se cierra con 'Cancelar' (solo oculta el modal); 'Aceptar' navegaria a la
+    pagina de actualizacion de datos, por eso NO se usa."""
+    try:
+        btn = frame.locator("#cancelarModalconfirmPerDataChg")
+        if btn.count() > 0 and btn.first.is_visible():
+            btn.first.click(timeout=3000)
+            frame.page.wait_for_timeout(400)
+    except Exception:
+        pass
+
+
+def _numero_cuenta_mostrada(frame) -> str:
+    """Numero de cuenta del bloque 'Informacion de la cuenta' ('' si no esta)."""
+    try:
+        loc = frame.locator("td:has-text('mero de cuenta') + td")
+        if loc.count() == 0:
+            return ""
+        return loc.first.inner_text(timeout=3000).strip()
+    except Exception:
+        return ""
+
+
+def _base_autoservicio(frame) -> str:
+    """URL base del controlador del autoservicio (.../SSvcController/)."""
+    url = ""
+    try:
+        url = frame.url or ""
+    except Exception:
+        pass
+    if "/SSvcController/" in url:
+        return url.split("/SSvcController/")[0] + "/SSvcController/"
+    return AUTOSERVICIO_BASE
+
+
+def _esperar_cuenta_mostrada(page, frame, cuenta_actual: str, timeout_ms: int = 20000):
+    """Espera a que el autoservicio muestre la cuenta pedida. Devuelve el frame
+    (reenganchado) o None si no aparece a tiempo."""
+    for _ in range(max(1, timeout_ms // 500)):
+        frame = _reenganchar_frame(page, frame)
+        if frame:
+            _cerrar_modal_datos_personales(frame)
+            if _numero_cuenta_mostrada(frame) == cuenta_actual:
+                return frame
+        page.wait_for_timeout(500)
+    return None
+
+
+def _ir_a_cuenta_por_url(page, frame, cuenta_actual: str, log):
+    """Metodo principal: abre la cuenta directo por URL dentro del iframe
+    (account?accountId=N). Confirmado en el portal: ~3 s por cuenta, sin
+    recargar Servicios en linea ni recorrer la tabla de suministros."""
+    try:
+        frame = _reenganchar_frame(page, frame)
+        if not frame:
+            return None
+        frame.goto(_base_autoservicio(frame) + "account?accountId=" + str(cuenta_actual),
+                   wait_until="domcontentloaded", timeout=60000)
+        return _esperar_cuenta_mostrada(page, frame, str(cuenta_actual))
+    except Exception as e:
+        if not _es_error_frame_detached(e):
+            log(f"  [{cuenta_actual}] [WARN] acceso directo por URL fallo: {e}")
+        return None
+
+
+def _ir_a_cuenta_por_buscador(page, frame, cuenta_actual: str, log):
+    """Respaldo: menu 'Buscar Cuenta' del autoservicio (cmsearchaccount),
+    formulario con input#accountId y boton #buttonSubmit."""
+    try:
+        frame = _reenganchar_frame(page, frame)
+        if not frame:
+            return None
+        frame.goto(_base_autoservicio(frame) + "cmsearchaccount",
+                   wait_until="domcontentloaded", timeout=60000)
+        _cerrar_modal_datos_personales(frame)
+        caja = frame.locator("input#accountId")
+        caja.wait_for(state="visible", timeout=15000)
+        caja.fill(str(cuenta_actual))
+        frame.locator("#buttonSubmit").first.click(timeout=8000)
+        return _esperar_cuenta_mostrada(page, frame, str(cuenta_actual))
+    except Exception as e:
+        if not _es_error_frame_detached(e):
+            log(f"  [{cuenta_actual}] [WARN] 'Buscar Cuenta' fallo: {e}")
+        return None
+
+
+def _abrir_cuenta(page, frame, cuenta_actual: str, log):
+    """Lleva el autoservicio a la cuenta pedida. Orden: URL directa ->
+    'Buscar Cuenta' -> metodo viejo (recargar Servicios en linea + buscar en
+    la tabla). Devuelve el frame listo o None."""
+    fr = _ir_a_cuenta_por_url(page, frame, cuenta_actual, log)
+    if fr:
+        return fr
+    log(f"  [{cuenta_actual}] Acceso directo sin resultado; probando 'Buscar Cuenta'...")
+    fr = _ir_a_cuenta_por_buscador(page, frame, cuenta_actual, log)
+    if fr:
+        return fr
+    log(f"  [{cuenta_actual}] 'Buscar Cuenta' sin resultado; buscando en la tabla del portal...")
+    fr = _abrir_servicios_en_linea(page, log)
+    if not fr:
+        return None
+    if not _ir_a_subcuenta(fr, page, cuenta_actual, log):
+        return None
+    if not _esperar_contexto_subcuenta(page, fr, timeout_ms=30000):
+        return None
+    fr = _reenganchar_frame(page, fr)
+    if fr:
+        _cerrar_modal_datos_personales(fr)
+    return fr
+
+
 def _ir_a_subcuenta(frame, page, cuenta_actual: str, log) -> bool:
     """Lleva a la pagina de una subcuenta: primero intenta el buscador directo
     del portal; si no esta disponible o no encuentra, cae a la paginacion."""
@@ -375,6 +489,72 @@ def _goto_estable(page, url: str, wait_until: str = "domcontentloaded", timeout:
     return False
  
  
+def _click_link_servicios_en_linea(page) -> bool:
+    """Hace click en el link 'Servicios en linea' de la pagina actual de UTE
+    (menu/portada). Primero intenta un click real sobre un link visible; si
+    todos estan ocultos (menu colapsado), dispara el click por JS."""
+    try:
+        visibles = page.locator("a[href*='servicios-en-linea']:visible")
+        if visibles.count() > 0:
+            visibles.first.click(timeout=8000)
+            return True
+    except Exception:
+        pass
+    try:
+        link = page.get_by_role("link", name=re.compile(r"Servicios\s+en\s+l[ií]nea", re.I))
+        if link.count() > 0 and link.first.is_visible():
+            link.first.click(timeout=8000)
+            return True
+    except Exception:
+        pass
+    try:
+        todos = page.locator("a[href*='servicios-en-linea']")
+        if todos.count() > 0:
+            todos.first.evaluate("el => el.click()")
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _abrir_servicios_en_linea(page, log, intentos: int = 3):
+    """Abre 'Servicios en linea' y devuelve el iframe de autoservicio (o None).
+
+    UTE: navegar directo a SERVICIOS_EN_LINEA con page.goto() estando logueado
+    dispara un ida y vuelta por el SSO (identityserver) que a veces termina en
+    la PORTADA de ute.com.uy en vez de en Servicios en linea, y el proceso
+    quedaba esperando ahi. Hacer click en el link (como haria el usuario) si
+    funciona, asi que si tras el goto no aparece el iframe, se clickea el link.
+    """
+    for intento in range(1, intentos + 1):
+        try:
+            if not _goto_estable(page, SERVICIOS_EN_LINEA, wait_until="domcontentloaded", timeout=60000):
+                continue
+        except Exception as e:
+            log(f"  [WARN] No se pudo abrir Servicios en linea: {e}")
+            page.wait_for_timeout(1500)
+            continue
+
+        frame = esperar_frame_autoservicio(page, timeout_ms=10000)
+        if frame:
+            return frame
+
+        log(f"  Servicios en linea no cargo (pagina actual: {page.url}). "
+            f"Haciendo click en el link (intento {intento}/{intentos})...")
+        if _click_link_servicios_en_linea(page):
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=30000)
+            except Exception:
+                pass
+            frame = esperar_frame_autoservicio(page, timeout_ms=40000)
+            if frame:
+                return frame
+        else:
+            log("  [WARN] No se encontro el link 'Servicios en linea' en la pagina.")
+        page.wait_for_timeout(1500)
+    return None
+
+
 def _detectar_modo_multicuentas(page, frame, timeout_ms: int = 25000) -> bool:
     intentos = max(1, timeout_ms // 500)
     for _ in range(intentos):
@@ -403,7 +583,8 @@ def _detectar_modo_multicuentas(page, frame, timeout_ms: int = 25000) -> bool:
 
 def abrir_mis_facturas_historial(page, frame, log):
     log("  Haciendo clic en 'Mis Facturas'...")
-    frame.get_by_text("Mis Facturas").click()
+    _cerrar_modal_datos_personales(frame)
+    frame.get_by_text("Mis Facturas").first.click()
     page.wait_for_timeout(1000)
  
     activado = False
@@ -872,12 +1053,7 @@ def run_historial(
                 pass
             page.wait_for_timeout(1200)
  
-            if not _goto_estable(page, SERVICIOS_EN_LINEA, wait_until="domcontentloaded", timeout=60000):
-                log("No se pudo abrir Servicios en linea.")
-                return
-            page.wait_for_timeout(3000)
- 
-            frame = esperar_frame_autoservicio(page)
+            frame = _abrir_servicios_en_linea(page, log)
             if not frame:
                 log("No se encontro iframe de autoservicio.")
                 log(f"Frames detectados: {_resumen_frames_debug(page)}")
@@ -909,22 +1085,13 @@ def run_historial(
                     log(f"\n{'='*50}\n[{cuenta_actual}] Iniciando...")
                     datos: list[dict] = []
                     try:
-                        if not _goto_estable(page, SERVICIOS_EN_LINEA, wait_until="domcontentloaded", timeout=60000):
-                            log(f"[{cuenta_actual}] No se pudo abrir Servicios en linea.")
-                            continue
-                        page.wait_for_timeout(2500)
-                        frame = esperar_frame_autoservicio(page)
-                        if not frame:
-                            log(f"[{cuenta_actual}] Sin iframe.")
-                            continue
-                        if not _ir_a_subcuenta(frame, page, cuenta_actual, log):
+                        # Ir directo a la cuenta (URL / 'Buscar Cuenta'), sin
+                        # recargar Servicios en linea ni recorrer la tabla.
+                        nuevo_frame = _abrir_cuenta(page, frame, str(cuenta_actual), log)
+                        if not nuevo_frame:
                             log(f"[{cuenta_actual}] No encontrada en el portal.")
                             continue
-                        if not _esperar_contexto_subcuenta(page, frame, timeout_ms=30000):
-                            log(f"[{cuenta_actual}] Timeout esperando carga.")
-                            continue
-                        page.wait_for_timeout(500)
-                        frame = _reenganchar_frame(page, frame)
+                        frame = nuevo_frame
                         datos = procesar_subcuenta_historial(
                             context, page, frame, cuenta_actual, output_dir, log, max_facturas=max_facturas
                         )
@@ -943,17 +1110,13 @@ def run_historial(
  
             if not multi:
                 log("Modo CUENTA UNICA.")
-                try:
-                    cuenta_actual = (
-                        frame.locator("td:has-text('Numero de cuenta') + td")
-                        .first.inner_text().strip()
-                    )
-                except Exception:
-                    cuenta_actual = ute_user
                 if not _esperar_contexto_subcuenta(page, frame, timeout_ms=30000):
                     log("Timeout esperando carga de cuenta unica.")
                     return
                 page.wait_for_timeout(500)
+                frame = _reenganchar_frame(page, frame) or frame
+                _cerrar_modal_datos_personales(frame)
+                cuenta_actual = _numero_cuenta_mostrada(frame) or ute_user
                 datos: list[dict] = []
                 try:
                     datos = procesar_subcuenta_historial(

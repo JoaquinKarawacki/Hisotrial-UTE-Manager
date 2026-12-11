@@ -206,7 +206,8 @@
       selectedClientId: null,
       editingClientId: null,
       descargaEnCurso: false,
-      selectedSubcuentas: {}
+      selectedSubcuentas: {},
+      filtroSubcuentas: {}
     };
 
     window.addEventListener('pywebviewready', function () {
@@ -278,10 +279,12 @@
       const subcuentas = cliente.subcuentas || [];
       const selected = state.selectedSubcuentas[cliente.id] || [];
 
+      const filtro = state.filtroSubcuentas[cliente.id] || '';
       const subRows = subcuentas.length === 0
         ? '<div class="sub-empty">No hay subcuentas cargadas para este cliente.</div>'
         : subcuentas.map(sc => `
-            <div class="sub-row">
+            <div class="sub-row" data-buscar="${escapeHtml(((sc.numero || '') + ' ' + (sc.apodo || '')).toLowerCase())}"
+                 style="${coincideFiltro(sc, filtro) ? '' : 'display:none'}">
               <input type="checkbox" ${selected.includes(sc.numero) ? 'checked' : ''} onchange="toggleSubcuenta('${escapeJs(sc.numero)}', this.checked)" />
               <div class="sub-number">${escapeHtml(sc.numero)}</div>
               <input type="text" class="sub-apodo" value="${escapeHtml(sc.apodo || '')}" placeholder="Apodo (opcional)" onchange="guardarApodo(${sc.id}, this.value)" />
@@ -317,8 +320,14 @@
             <button class="btn btn-outline" onclick="limpiarSeleccionSubcuentas()">Limpiar</button>
             <button class="btn btn-danger" onclick="eliminarSubcuentasSeleccionadas()">Eliminar sel.</button>
           </div>
-          <div class="subcuentas-list">${subRows}</div>
-          <div class="sub-meta">Seleccionadas: <strong>${selected.length}</strong> de ${subcuentas.length}</div>
+          ${subcuentas.length > 0 ? `
+          <div class="form-group" style="max-width: 360px; margin-bottom: 10px;">
+            <label class="form-label" for="filtroSubcuentas">Buscar subcuenta</label>
+            <input type="search" id="filtroSubcuentas" class="form-input" placeholder="Número o apodo..."
+                   value="${escapeHtml(filtro)}" oninput="filtrarSubcuentas(this.value)" />
+          </div>` : ''}
+          <div class="subcuentas-list">${subRows}<div class="sub-empty" id="subSinCoincidencias" style="display:none">Ninguna subcuenta coincide con la búsqueda.</div></div>
+          <div class="sub-meta">Seleccionadas: <strong>${selected.length}</strong> de ${subcuentas.length}<span id="subMetaFiltro"></span></div>
         </div>
 
         <div class="form-card">
@@ -335,6 +344,22 @@
           </div>
         </div>
 
+        <div class="form-card">
+          <div class="form-title">Descarga rápida de suministro</div>
+          <p style="margin-bottom: 12px; font-size: 12px; color: var(--seg-gray);">
+            Descarga solo los suministros que escribas acá, sin agregarlos a la lista de subcuentas.
+            Usa la cantidad de facturas indicada arriba.
+          </p>
+          <div class="sub-toolbar" style="margin-bottom: 0;">
+            <div class="form-group">
+              <label class="form-label" for="quickSubcuentas">Número(s) de suministro</label>
+              <input type="text" id="quickSubcuentas" class="form-input" placeholder="Ej: 0392341000 (o varios separados por coma)"
+                     onkeydown="if (event.key === 'Enter') iniciarDescargaRapida(${cliente.id})" />
+            </div>
+            <button id="btnDescargaRapida" class="btn btn-primary" onclick="iniciarDescargaRapida(${cliente.id})">Descargar solo estos</button>
+          </div>
+        </div>
+
         <div class="logs-card">
           <div class="logs-header">Log de Descarga</div>
           <div id="logsContent" class="logs-content empty">Inicia una descarga para ver el progreso aquí...</div>
@@ -342,6 +367,36 @@
       `;
 
       document.getElementById('contentArea').innerHTML = html;
+      actualizarMetaFiltro();
+    }
+
+    function coincideFiltro(sc, filtro) {
+      const f = String(filtro || '').trim().toLowerCase();
+      if (!f) return true;
+      return ((sc.numero || '') + ' ' + (sc.apodo || '')).toLowerCase().includes(f);
+    }
+
+    // Filtra ocultando filas (sin re-render, para no perder el foco del input).
+    function filtrarSubcuentas(valor) {
+      const cliente = getClienteActual();
+      if (!cliente) return;
+      state.filtroSubcuentas[cliente.id] = valor;
+      const f = String(valor || '').trim().toLowerCase();
+      document.querySelectorAll('.subcuentas-list .sub-row').forEach(row => {
+        row.style.display = (!f || (row.dataset.buscar || '').includes(f)) ? '' : 'none';
+      });
+      actualizarMetaFiltro();
+    }
+
+    function actualizarMetaFiltro() {
+      const cliente = getClienteActual();
+      const meta = document.getElementById('subMetaFiltro');
+      const vacio = document.getElementById('subSinCoincidencias');
+      if (!cliente || !meta) return;
+      const filtro = (state.filtroSubcuentas[cliente.id] || '').trim();
+      const visibles = (cliente.subcuentas || []).filter(sc => coincideFiltro(sc, filtro)).length;
+      meta.textContent = filtro ? ` · Mostrando ${visibles} que coinciden con "${filtro}"` : '';
+      if (vacio) vacio.style.display = (filtro && visibles === 0) ? '' : 'none';
     }
 
     function abrirModalNewClient() {
@@ -589,7 +644,11 @@
     function seleccionarTodasSubcuentas() {
       const cliente = getClienteActual();
       if (!cliente) return;
-      state.selectedSubcuentas[cliente.id] = (cliente.subcuentas || []).map(s => s.numero);
+      // Con un filtro activo, "Sel. Todas" suma solo las visibles (las que coinciden).
+      const filtro = state.filtroSubcuentas[cliente.id] || '';
+      const visibles = (cliente.subcuentas || []).filter(sc => coincideFiltro(sc, filtro)).map(s => s.numero);
+      const actuales = filtro ? (state.selectedSubcuentas[cliente.id] || []) : [];
+      state.selectedSubcuentas[cliente.id] = Array.from(new Set([...actuales, ...visibles]));
       renderClientContent();
     }
 
@@ -600,15 +659,42 @@
       renderClientContent();
     }
 
-    async function iniciarDescarga(clienteId) {
+    async function iniciarDescargaRapida(clienteId) {
+      const input = document.getElementById('quickSubcuentas');
+      const numeros = parseSubcuentasInput(input && input.value);
+      if (numeros.length === 0) {
+        // Importante: con lista vacia el motor descargaria TODAS las del portal.
+        alert('Escribí al menos un número de suministro.');
+        return;
+      }
+      const invalidos = numeros.filter(n => !/^\d+$/.test(n));
+      if (invalidos.length) {
+        alert('Estos valores no son números de suministro válidos:\n' + invalidos.join(', '));
+        return;
+      }
+      await iniciarDescarga(clienteId, numeros);
+    }
+
+    function setBotonesDescarga(enCurso) {
+      const btn = document.getElementById('btnDescargar');
+      if (btn) {
+        btn.disabled = enCurso;
+        btn.textContent = enCurso ? 'Descargando...' : 'Iniciar Descarga';
+      }
+      const btnRapida = document.getElementById('btnDescargaRapida');
+      if (btnRapida) btnRapida.disabled = enCurso;
+    }
+
+    async function iniciarDescarga(clienteId, seleccionForzada) {
       if (state.descargaEnCurso) {
         alert('Ya hay una descarga en progreso');
         return;
       }
 
-      const btnDescargar = document.getElementById('btnDescargar');
       const logsDiv = document.getElementById('logsContent');
-      const seleccion = (state.selectedSubcuentas[clienteId] || []).slice();
+      const seleccion = Array.isArray(seleccionForzada)
+        ? seleccionForzada.slice()
+        : (state.selectedSubcuentas[clienteId] || []).slice();
 
       const maxInput = document.getElementById('maxFacturas');
       let maxFacturas = parseInt(maxInput && maxInput.value, 10);
@@ -617,8 +703,7 @@
       }
 
       state.descargaEnCurso = true;
-      btnDescargar.disabled = true;
-      btnDescargar.textContent = 'Descargando...';
+      setBotonesDescarga(true);
       logsDiv.textContent = '';
       logsDiv.classList.remove('empty');
 
@@ -626,9 +711,13 @@
         const result = await window.pywebview.api.iniciar_descarga(clienteId, seleccion, maxFacturas);
         if (!result || !result.ok) {
           logsDiv.textContent += 'Error: ' + ((result && result.error) || 'Desconocido') + '\n';
+          state.descargaEnCurso = false;
+          setBotonesDescarga(false);
         }
       } catch (e) {
         logsDiv.textContent += 'Error: ' + e.message + '\n';
+        state.descargaEnCurso = false;
+        setBotonesDescarga(false);
       }
     }
 
@@ -643,11 +732,7 @@
 
       if (mensaje.includes('__DESCARGA_FINALIZADA__')) {
         state.descargaEnCurso = false;
-        const btnDescargar = document.getElementById('btnDescargar');
-        if (btnDescargar) {
-          btnDescargar.disabled = false;
-          btnDescargar.textContent = 'Iniciar Descarga';
-        }
+        setBotonesDescarga(false);
       }
     };
 
